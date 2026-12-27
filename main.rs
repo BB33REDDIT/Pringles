@@ -1,10 +1,4 @@
-//! sound-send — acoustic sender for arbitrary UTF-8 messages.
-//!
-//!   sound-send play [MESSAGE...]        play through the speakers
-//!   sound-send wav <PATH> [MESSAGE...]  write a WAV instead
-//!
-//! MESSAGE is the rest of the line; if omitted, it is read from stdin.
-//! Decode with:  python sound_recv.py --wav <PATH>   (or --listen N)
+mod crypto;
 
 use std::io::Read;
 use std::path::Path;
@@ -12,34 +6,34 @@ use std::path::Path;
 use ccl_protocol::{frame, send, ChannelError};
 use ccl_transmitters::acoustic::AcousticChannel;
 
-// Must match sound_recv.py / acoustic.rs.
 const SAMPLE_RATE: u32 = 48_000;
 const CARRIER_HZ: f64 = 18_000.0;
 const SAMPLES_PER_SYMBOL: usize = 960;
 
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
+    let mut args: Vec<String> = std::env::args().collect();
+    let key = take_flag(&mut args, "--key");
     let mut ch = AcousticChannel::new(SAMPLE_RATE, CARRIER_HZ, SAMPLES_PER_SYMBOL);
 
     let result = match args.get(1).map(String::as_str) {
         Some("play") => {
             let msg = message(&args, 2);
-            send(&mut ch, msg.as_bytes()).map(|_| format!("Played {} bytes.", msg.len()))
+            send(&mut ch, &payload(&key, &msg)).map(|_| format!("Played {}.", summary(&msg, &key)))
         }
         Some("wav") => {
             let Some(path) = args.get(2).cloned() else { usage() };
             let msg = message(&args, 3);
-            let framed = frame::encode(msg.as_bytes()).expect("message exceeds 65535 bytes");
+            let framed = frame::encode(&payload(&key, &msg)).expect("message exceeds 65535 bytes");
             let samples = ch.modulate(&framed);
             ch.write_wav(Path::new(&path), &samples)
-                .map(|_| format!("Wrote {path} ({} bytes).", msg.len()))
+                .map(|_| format!("Wrote {path} ({}).", summary(&msg, &key)))
                 .map_err(|e| ChannelError::Io(e.to_string()))
         }
         _ => usage(),
     };
 
     match result {
-        Ok(msg) => println!("{msg}"),
+        Ok(line) => println!("{line}"),
         Err(e) => {
             eprintln!("failed: {e:?}");
             std::process::exit(1);
@@ -47,7 +41,24 @@ fn main() {
     }
 }
 
-/// args[from..] joined by spaces, or stdin when none are given. Never empty.
+fn payload(key: &Option<String>, msg: &str) -> Vec<u8> {
+    match key {
+        Some(k) => crypto::encrypt(k, msg.as_bytes()),
+        None => msg.as_bytes().to_vec(),
+    }
+}
+
+fn summary(msg: &str, key: &Option<String>) -> String {
+    format!("{} bytes{}", msg.len(), if key.is_some() { ", encrypted" } else { "" })
+}
+
+fn take_flag(args: &mut Vec<String>, name: &str) -> Option<String> {
+    let i = args.iter().position(|a| a == name)?;
+    let val = (i + 1 < args.len()).then(|| args.remove(i + 1));
+    args.remove(i);
+    val
+}
+
 fn message(args: &[String], from: usize) -> String {
     let msg = if args.len() > from {
         args[from..].join(" ")
@@ -63,6 +74,6 @@ fn message(args: &[String], from: usize) -> String {
 }
 
 fn usage() -> ! {
-    eprintln!("usage: sound-send play [MSG...] | wav <PATH> [MSG...]   (omit MSG to read stdin)");
+    eprintln!("usage: sound-send play [--key PASS] [MSG...] | wav <PATH> [--key PASS] [MSG...]");
     std::process::exit(2);
 }
